@@ -547,7 +547,9 @@ class GradlePluginTestBase(util.BuildToolTestBase):
             log = Logger()
             gradlew_cmd = util.get_gradle_wrapper(target_dir, self.env)
             cmd = gradlew_cmd + ["--info", "assemble"]
-            out, return_code = util.run_cmd(cmd, self.env, cwd=target_dir, logger=log)
+            # A cached wheel can install successfully even when the proxy is unreachable.
+            env = {**self.env, "PIP_NO_CACHE_DIR": "1"}
+            out, return_code = util.run_cmd(cmd, env, cwd=target_dir, logger=log)
             assert return_code != 0, out
             expected_proxy = "--proxy http://somethingnonexisting.oracle.com:1234"
             util.check_ouput(expected_proxy, out, contains=True, logger=log)
