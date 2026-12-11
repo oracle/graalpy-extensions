@@ -8,6 +8,12 @@ GraalPy itself; those changes are recorded in the
 [GraalPy changelog](https://github.com/oracle/graalpython/blob/master/CHANGELOG.md)
 under the "GraalPy Embedding" section.
 
+## 25.7
+
+* The Maven and Gradle plugins now accept lockfiles containing version ranges
+  such as `python-dateutil>=2.1,<3.0.0`. Existing lockfiles with these ranges
+  can be used without regeneration. [#87](https://github.com/oracle/graalpy-extensions/issues/87)
+
 ## 25.3
 
 * BouncyCastle is no longer pulled in transitively by the GraalPy embedding
