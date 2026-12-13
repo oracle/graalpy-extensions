@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024, 2025, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2024, 2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * The Universal Permissive License (UPL), Version 1.0
@@ -155,10 +155,10 @@ final class VirtualFileSystemImpl implements FileSystem, AutoCloseable {
 	private final Map<String, BaseEntry> vfsEntries = new HashMap<>();
 
 	/**
-	 * Class used to read resources with getResource(name). By default
+	 * Classloader used to read resources. By default, the classloader of
 	 * VirtualFileSystem.class.
 	 */
-	private Class<?> resourceLoadingClass;
+	private final ClassLoader resourceClassLoader;
 
 	static final String PLATFORM_SEPARATOR = Paths.get("").getFileSystem().getSeparator();
 	private static final char RESOURCE_SEPARATOR_CHAR = '/';
@@ -327,6 +327,8 @@ final class VirtualFileSystemImpl implements FileSystem, AutoCloseable {
 		private final Path extractDir;
 
 		DeleteTempDir(Path extractDir) {
+			super(null, null, "GraalPy VFS temporary directory cleanup", 0, false);
+			setContextClassLoader(null);
 			this.extractDir = extractDir;
 		}
 
@@ -381,11 +383,11 @@ final class VirtualFileSystemImpl implements FileSystem, AutoCloseable {
 	 * argument may be {@code null} causing that no extraction will happen.
 	 */
 	VirtualFileSystemImpl(Predicate<Path> extractFilter, Path mountPoint, String resourceDirectory, HostIO allowHostIO,
-			Class<?> resourceLoadingClass, boolean caseInsensitive) {
-		if (resourceLoadingClass != null) {
-			this.resourceLoadingClass = resourceLoadingClass;
+			ClassLoader resourceClassLoader, boolean caseInsensitive) {
+		if (resourceClassLoader != null) {
+			this.resourceClassLoader = resourceClassLoader;
 		} else {
-			this.resourceLoadingClass = VirtualFileSystem.class;
+			this.resourceClassLoader = VirtualFileSystem.class.getClassLoader();
 		}
 		this.caseInsensitive = caseInsensitive;
 		this.mountPoint = mountPoint;
@@ -394,10 +396,14 @@ final class VirtualFileSystemImpl implements FileSystem, AutoCloseable {
 		this.platformVenvPath = resourcePathToPlatformPath(absoluteResourcePath(vfsRoot, VFS_VENV));
 		this.platformSrcPath = resourcePathToPlatformPath(absoluteResourcePath(vfsRoot, VFS_SRC));
 
-		fine("VirtualFilesystem %s, allowHostIO: %s, resourceLoadingClass: %s, caseInsensitive: %s, extractOnStartup: %s%s",
-				mountPoint, allowHostIO.toString(), this.resourceLoadingClass.getName(), caseInsensitive,
-				extractOnStartup, extractFilter != null ? "" : ", extractFilter: null");
-
+		if (LOGGER.isLoggable(Level.FINE)) {
+			var classLoaderLabel = this.resourceClassLoader == VirtualFileSystem.class.getClassLoader()
+					? "VirtualFileSystem"
+					: "custom";
+			fine("VirtualFilesystem %s, allowHostIO: %s, resourceClassLoader: %s, caseInsensitive: %s, extractOnStartup: %s%s",
+					mountPoint, allowHostIO.toString(), classLoaderLabel, caseInsensitive, extractOnStartup,
+					extractFilter != null ? "" : ", extractFilter: null");
+		}
 		this.extractFilter = extractFilter;
 		if (extractFilter != null) {
 			try {
@@ -444,6 +450,11 @@ final class VirtualFileSystemImpl implements FileSystem, AutoCloseable {
 	public void close() {
 		if (deleteTempDir != null) {
 			deleteTempDir.removeExtractDir();
+			try {
+				Runtime.getRuntime().removeShutdownHook(deleteTempDir);
+			} catch (IllegalStateException e) {
+				// The JVM is already shutting down.
+			}
 		}
 	}
 
@@ -702,7 +713,7 @@ final class VirtualFileSystemImpl implements FileSystem, AutoCloseable {
 				throw new IllegalStateException(
 						String.format("IO error while reading venv contents file'%s'.", contentsPath), ex);
 			}
-			for (String line : contents.split("\n")) {
+			for (String line : contents.lines().toList()) {
 				if (line.startsWith(KEY_PLATFORM + "=")) {
 					String platform = line.substring(KEY_PLATFORM.length() + 1);
 					if (!platform.equals(PLATFORM)) {
@@ -747,7 +758,7 @@ final class VirtualFileSystemImpl implements FileSystem, AutoCloseable {
 	private List<URL> getFilelistURLs(String filelistPath) {
 		List<URL> filelistUrls;
 		try {
-			filelistUrls = Collections.list(this.resourceLoadingClass.getClassLoader().getResources(filelistPath));
+			filelistUrls = Collections.list(resourceClassLoader.getResources(filelistPath));
 		} catch (IOException e) {
 			throw new IllegalStateException("IO error during reading the VirtualFileSystem metadata", e);
 		}
@@ -822,8 +833,7 @@ final class VirtualFileSystemImpl implements FileSystem, AutoCloseable {
 		// the venv
 		ArrayList<URL> venvUrls;
 		try {
-			venvUrls = Collections
-					.list(this.resourceLoadingClass.getClassLoader().getResources(resourcePath(vfsRoot, VFS_VENV)));
+			venvUrls = Collections.list(resourceClassLoader.getResources(resourcePath(vfsRoot, VFS_VENV)));
 		} catch (IOException e) {
 			warn("Cannot check compatibility of the merged virtual environments. Cannot read list of packages installed in the virtual environments. IOException: "
 					+ e.getMessage());
@@ -844,8 +854,7 @@ final class VirtualFileSystemImpl implements FileSystem, AutoCloseable {
 		}
 		ArrayList<URL> installedUrls;
 		try {
-			installedUrls = Collections.list(
-					this.resourceLoadingClass.getClassLoader().getResources(resourcePath(vfsRoot, INSTALLED_FILE)));
+			installedUrls = Collections.list(resourceClassLoader.getResources(resourcePath(vfsRoot, INSTALLED_FILE)));
 		} catch (IOException e) {
 			warn("Cannot check compatibility of the merged virtual environments. Cannot read list of packages installed in the virtual environments. IOException: "
 					+ e.getMessage());
@@ -889,8 +898,7 @@ final class VirtualFileSystemImpl implements FileSystem, AutoCloseable {
 		// Check compatibility of GraalPy versions that were used to create the VFSs
 		ArrayList<URL> contentsUrls;
 		try {
-			contentsUrls = Collections.list(
-					this.resourceLoadingClass.getClassLoader().getResources(resourcePath(vfsRoot, CONTENTS_FILE)));
+			contentsUrls = Collections.list(resourceClassLoader.getResources(resourcePath(vfsRoot, CONTENTS_FILE)));
 		} catch (IOException e) {
 			warn("Cannot check compatibility of the merged virtual environments. Cannot read GraalPy version of the virtual environments. IOException: "
 					+ e.getMessage());
@@ -930,7 +938,7 @@ final class VirtualFileSystemImpl implements FileSystem, AutoCloseable {
 	}
 
 	private URL getResourceUrl(String path) throws IOException {
-		List<URL> urls = Collections.list(this.resourceLoadingClass.getClassLoader().getResources(path.substring(1)));
+		List<URL> urls = Collections.list(resourceClassLoader.getResources(path.substring(1)));
 		if (vfsRootURL != null) {
 			urls = getURLInRoot(urls);
 		}
@@ -1486,17 +1494,13 @@ final class VirtualFileSystemImpl implements FileSystem, AutoCloseable {
 	}
 
 	@Override
-	public void copy(Path s, Path t, CopyOption... options) {
-		// CompositeFileSystem never dispatches to us
-		// CompositeFileSystem.copy() -> FileSystem.copy() -> IOHelper.copy()
-		throw new RuntimeException("should not reach here");
+	public void copy(Path s, Path t, CopyOption... options) throws IOException {
+		FileSystem.super.copy(s, t, options);
 	}
 
 	@Override
-	public void move(Path s, Path t, CopyOption... options) {
-		// CompositeFileSystem never dispatches to us
-		// CompositeFileSystem.move() -> FileSystem.move() -> IOHelper.move()
-		throw new RuntimeException("should not reach here");
+	public void move(Path s, Path t, CopyOption... options) throws IOException {
+		FileSystem.super.move(s, t, options);
 	}
 
 	@Override

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023, 2025, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2023, 2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * The Universal Permissive License (UPL), Version 1.0
@@ -53,6 +53,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import org.graalvm.polyglot.io.FileSystem;
+import org.graalvm.python.embedding.VirtualFileSystem;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
 import java.io.IOException;
@@ -60,6 +67,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.URI;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.ByteBuffer;
 import java.nio.channels.NonWritableChannelException;
 import java.nio.channels.SeekableByteChannel;
@@ -87,6 +96,7 @@ import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.logging.Handler;
 import java.util.logging.Level;
+import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import java.util.stream.Stream;
 import org.graalvm.polyglot.io.FileSystem;
@@ -116,6 +126,15 @@ public class VirtualFileSystemTest {
 		f = vfs.getClass().getDeclaredField("delegatingFileSystem");
 		f.setAccessible(true);
 		return (FileSystem) f.get(vfs);
+	}
+
+	private static Thread getDeleteTempDir(VirtualFileSystem vfs) throws ReflectiveOperationException {
+		Field implField = vfs.getClass().getDeclaredField("impl");
+		implField.setAccessible(true);
+		Object impl = implField.get(vfs);
+		Field deleteTempDirField = impl.getClass().getDeclaredField("deleteTempDir");
+		deleteTempDirField.setAccessible(true);
+		return (Thread) deleteTempDirField.get(impl);
 	}
 
 	public VirtualFileSystemTest() {
@@ -1188,8 +1207,7 @@ public class VirtualFileSystemTest {
 			newByteChannelRealFS(rwHostIOVFS, realFSSource, "moved text");
 		}
 
-		var exCls = IS_WINDOWS ? SecurityException.class : IOException.class;
-		assertThrows(exCls, () -> rHostIOVFS.move(realFSSource2, realFSTarget2));
+		assertThrows(SecurityException.class, () -> rHostIOVFS.move(realFSSource2, realFSTarget2));
 		assertThrows(SecurityException.class, () -> noHostIOVFS.move(realFSSource2, realFSTarget2));
 	}
 
@@ -1211,7 +1229,7 @@ public class VirtualFileSystemTest {
 		}
 
 		Files.delete(realFSSource);
-		assertThrows(NoSuchFileException.class, () -> rHostIOVFS.copy(realFSSource, realFSTarget));
+		assertThrows(SecurityException.class, () -> rHostIOVFS.copy(realFSSource, realFSTarget));
 		assertThrows(SecurityException.class, () -> noHostIOVFS.copy(realFSSource, realFSTarget));
 
 		Files.createFile(realFSSource);
@@ -1284,6 +1302,72 @@ public class VirtualFileSystemTest {
 		for (FileSystem fs : new FileSystem[]{rwHostIOVFS, rHostIOVFS, noHostIOVFS}) {
 			assertTrue(fs.isFileStoreReadOnly(VFS_ROOT_PATH.resolve("file1")));
 			assertThrows(NoSuchFileException.class, () -> fs.isFileStoreReadOnly(VFS_ROOT_PATH.resolve("bogus")));
+		}
+	}
+
+	@Test
+	public void platformMetadataLineEndings(@TempDir Path tempDir) throws Exception {
+		String resourceDirectory = "platform-test-vfs";
+		Path venv = Files.createDirectories(tempDir.resolve(resourceDirectory).resolve("venv"));
+		Files.writeString(venv.resolve("native.dll"), "test native library");
+		Files.write(tempDir.resolve(resourceDirectory).resolve("fileslist.txt"), List.of(
+				"/" + resourceDirectory + "/venv/contents", "/" + resourceDirectory + "/venv/native.dll"));
+		String currentPlatform = System.getProperty("os.name") + " " + System.getProperty("os.arch");
+		List<String> warnings = new ArrayList<>();
+		Handler handler = new Handler() {
+			@Override
+			public void publish(LogRecord record) {
+				if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
+					warnings.add(record.getMessage());
+				}
+			}
+
+			@Override
+			public void flush() {
+			}
+
+			@Override
+			public void close() {
+			}
+		};
+		Logger logger = Logger.getLogger(VirtualFileSystem.class.getName());
+		logger.addHandler(handler);
+		try (URLClassLoader loader = new URLClassLoader(new URL[]{tempDir.toUri().toURL()}, null)) {
+			for (String lineEnding : List.of("\n", "\r\n")) {
+				for (String platform : List.of(currentPlatform, "incompatible-platform")) {
+					// The version is deliberately bogus: this test checks only platform metadata.
+					Files.writeString(venv.resolve("contents"), "version=bogus" + lineEnding + "platform=" + platform
+							+ lineEnding + "packages=ujson==6.1.0" + lineEnding);
+					warnings.clear();
+					try (VirtualFileSystem vfs = VirtualFileSystem.newBuilder().resourceDirectory(resourceDirectory)
+							.resourceClassLoader(loader).build()) {
+						getDelegatingFS(vfs).checkAccess(Path.of(vfs.getMountPoint(), "venv", "native.dll"),
+								Set.of(AccessMode.READ));
+						boolean warned = warnings.stream()
+								.anyMatch(m -> m.contains("not compatible with the current platform"));
+						assertEquals(!platform.equals(currentPlatform), warned, warnings.toString());
+					}
+				}
+			}
+		} finally {
+			logger.removeHandler(handler);
+		}
+	}
+
+	@Test
+	public void closeRemovesShutdownHook() throws Exception {
+		VirtualFileSystem vfs = VirtualFileSystem.newBuilder().resourceLoadingClass(VirtualFileSystemTest.class)
+				.build();
+		Thread shutdownHook = getDeleteTempDir(vfs);
+		assertNull(shutdownHook.getContextClassLoader());
+		try {
+			vfs.close();
+			// Re-registering the same hook would fail if close() had not removed it.
+			Runtime.getRuntime().addShutdownHook(shutdownHook);
+			assertTrue(Runtime.getRuntime().removeShutdownHook(shutdownHook));
+		} finally {
+			Runtime.getRuntime().removeShutdownHook(shutdownHook);
+			vfs.close();
 		}
 	}
 
