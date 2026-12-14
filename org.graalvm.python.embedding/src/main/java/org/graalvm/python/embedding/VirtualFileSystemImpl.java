@@ -1364,12 +1364,18 @@ final class VirtualFileSystemImpl implements FileSystem, AutoCloseable {
 
 	@Override
 	public void copy(Path s, Path t, CopyOption... options) throws IOException {
-		FileSystem.super.copy(s, t, options);
+		// CompositeFileSystem dispatches to us when both paths are in the VFS
+		Objects.requireNonNull(s);
+		Objects.requireNonNull(t);
+		throw securityException("VFS.copy", String.format("read-only filesystem, can't copy '%s' to '%s'", s, t));
 	}
 
 	@Override
 	public void move(Path s, Path t, CopyOption... options) throws IOException {
-		FileSystem.super.move(s, t, options);
+		// CompositeFileSystem dispatches to us when both paths are in the VFS
+		Objects.requireNonNull(s);
+		Objects.requireNonNull(t);
+		throw securityException("VFS.move", String.format("read-only filesystem, can't move '%s' to '%s'", s, t));
 	}
 
 	@Override

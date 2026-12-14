@@ -1137,6 +1137,9 @@ public class VirtualFileSystemTest {
 
 			assertThrows(SecurityException.class,
 					() -> fs.move(VFS_ROOT_PATH.resolve("file1"), VFS_ROOT_PATH.resolve("file2")));
+			assertThrows(SecurityException.class,
+					() -> fs.move(VFS_ROOT_PATH.resolve("file1"), VFS_ROOT_PATH.resolve("file2"),
+							StandardCopyOption.ATOMIC_MOVE));
 		}
 
 		try (SeekableByteChannel ch = rwHostIOVFS.newByteChannel(realFSSource, Set.of(StandardOpenOption.WRITE))) {
