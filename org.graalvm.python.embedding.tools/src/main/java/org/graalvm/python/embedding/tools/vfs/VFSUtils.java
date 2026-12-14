@@ -58,12 +58,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
-import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
@@ -426,7 +423,7 @@ public final class VFSUtils {
 
 	private static class VenvContents {
 		private static final String KEY_VERSION = "version";
-		private static final String KEY_PACKAGES = "input_packages";
+		private static final String KEY_PACKAGE = "input_package";
 		private static final String KEY_PLATFORM = "platform";
 		private static final String CONTENTS_FILE_NAME = "contents";
 		final Path contentsFile;
@@ -455,17 +452,19 @@ public final class VFSUtils {
 				}
 				if (lines.get(0).startsWith("version=")) {
 					// this was created with version >= 25
-					Map<String, String> m = new HashMap<>();
-					for (String l : lines) {
-						int idx = l.indexOf("=");
-						m.put(l.substring(0, idx), l.substring(idx + 1));
+					String graalPyVersion = null;
+					String platform = null;
+					List<String> packages = new ArrayList<>();
+					for (String line : lines) {
+						int idx = line.indexOf('=');
+						String value = line.substring(idx + 1);
+						switch (line.substring(0, idx)) {
+							case KEY_VERSION -> graalPyVersion = value;
+							case KEY_PLATFORM -> platform = value;
+							case KEY_PACKAGE -> packages.add(value);
+							case "input_packages" -> packages.addAll(splitInputPackages(value));
+						}
 					}
-					String graalPyVersion = m.get(KEY_VERSION);
-					String platform = m.get(KEY_PLATFORM);
-					String packagesLine = m.get(KEY_PACKAGES);
-					List<String> packages = packagesLine != null
-							? Arrays.asList(packagesLine.split(","))
-							: Collections.emptyList();
 					return new VenvContents(contentsFile, packages, graalPyVersion, platform);
 				} else {
 					List<String> packages = new ArrayList<>();
@@ -485,20 +484,25 @@ public final class VFSUtils {
 			List<String> lines = new ArrayList<>();
 			lines.add(KEY_VERSION + "=" + graalPyVersion);
 			lines.add(KEY_PLATFORM + "=" + PLATFORM);
-			lines.add(KEY_PACKAGES + "=" + String.join(",", pkgs));
+			for (String pkg : pkgs) {
+				lines.add(KEY_PACKAGE + "=" + pkg);
+			}
 			Files.write(contentsFile, lines, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
 		}
 	}
 
 	private static final String GRAALPY_VERSION_PREFIX = "# graalpy-version: ";
+	private static final String INPUT_PACKAGE_PREFIX = "# input-package: ";
 	private static final String INPUT_PACKAGES_PREFIX = "# input-packages: ";
-	private static final String INPUT_PACKAGES_DELIMITER = ",";
+
+	// A comma followed by a version operator continues the same requirement.
+	private static List<String> splitInputPackages(String packages) {
+		return Arrays.asList(packages.split(",(?!\\s*[<>=!~])"));
+	}
 
 	private record LockFile(Path path, List<String> inputPackages, List<String> packages) {
 
 		static LockFile fromFile(Path file, BuildToolLog log) throws IOException {
-			List<String> packages = new ArrayList<>();
-			List<String> inputPackages = null;
 			List<String> lines;
 			try {
 				lines = Files.readAllLines(file);
@@ -511,45 +515,39 @@ public final class VFSUtils {
 			// format:
 			// 1.) a multiline header comment
 			// 2.) graalpy version - 1 line (starting with comment #)
-			// 2.) input packages - 1 line (starting with comment #)
-			// 3.) locked packages - 1 line each (as input for pip install)
+			// 3.) input packages - one comment per requirement (older files used a single
+			// line)
+			// 4.) locked packages - 1 line each (as input for pip install)
 			// see also LockFile.write()
-			Iterator<String> it = lines.iterator();
-			try {
-				// graalpy version, we don't care about it for now, but with future versions the
-				// file format might change, and we will need to know to parse differently
-				String graalPyVersion = null;
-				while (it.hasNext()) {
-					String line = it.next();
-					if (line.startsWith(GRAALPY_VERSION_PREFIX)) {
-						graalPyVersion = line.substring(GRAALPY_VERSION_PREFIX.length()).trim();
-						if (graalPyVersion.isEmpty()) {
-							throw wrongFormat(file, lines, log);
-						}
-						break;
-					}
-				}
-				if (graalPyVersion == null) {
-					throw wrongFormat(file, lines, log);
-				}
-				// input packages
-				String line = it.next();
-				if (!line.startsWith(INPUT_PACKAGES_PREFIX)) {
-					throw wrongFormat(file, lines, log);
-				}
-				String pkgs = line.substring(INPUT_PACKAGES_PREFIX.length()).trim();
+			int index = 0;
+			while (index < lines.size() && !lines.get(index).startsWith(GRAALPY_VERSION_PREFIX)) {
+				index++;
+			}
+			if (index + 1 >= lines.size() || lines.get(index).substring(GRAALPY_VERSION_PREFIX.length()).isBlank()) {
+				throw wrongFormat(file, lines, log);
+			}
+			index++;
+			List<String> inputPackages;
+			if (lines.get(index).startsWith(INPUT_PACKAGES_PREFIX)) {
+				String pkgs = lines.get(index++).substring(INPUT_PACKAGES_PREFIX.length()).trim();
 				if (pkgs.isEmpty()) {
 					throw wrongFormat(file, lines, log);
 				}
-				inputPackages = Arrays.asList(pkgs.split(INPUT_PACKAGES_DELIMITER));
-				// locked packages
-				while (it.hasNext()) {
-					packages.add(it.next());
+				inputPackages = splitInputPackages(pkgs);
+			} else {
+				inputPackages = new ArrayList<>();
+				while (index < lines.size() && lines.get(index).startsWith(INPUT_PACKAGE_PREFIX)) {
+					String pkg = lines.get(index++).substring(INPUT_PACKAGE_PREFIX.length());
+					if (pkg.isBlank()) {
+						throw wrongFormat(file, lines, log);
+					}
+					inputPackages.add(pkg);
 				}
-			} catch (NoSuchElementException e) {
-				throw wrongFormat(file, lines, log);
+				if (inputPackages.isEmpty()) {
+					throw wrongFormat(file, lines, log);
+				}
 			}
-			return new LockFile(file, inputPackages, packages);
+			return new LockFile(file, inputPackages, lines.subList(index, lines.size()));
 		}
 
 		private static IOException wrongFormat(Path file, List<String> lines, BuildToolLog log) {
@@ -576,7 +574,9 @@ public final class VFSUtils {
 			InstalledPackages installedPackages = InstalledPackages.fromVenv(venvDirectory);
 			List<String> header = getHeaderList(lockFileHeader);
 			header.add(GRAALPY_VERSION_PREFIX + graalPyVersion);
-			header.add(INPUT_PACKAGES_PREFIX + String.join(INPUT_PACKAGES_DELIMITER, inputPackages));
+			for (String pkg : inputPackages) {
+				header.add(INPUT_PACKAGE_PREFIX + pkg);
+			}
 			Files.write(lockFile, header, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
 			Files.write(lockFile, installedPackages.packages, StandardOpenOption.APPEND);
 

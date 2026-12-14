@@ -131,7 +131,11 @@ tmp_files+=("${zip_file}")
 
 echo "Downloading: $asset_url"
 curl -L -o "${zip_file}" "$asset_url"
-unzip -q -o "${zip_file}" -d "${bundle_dir}"
+if command -v unzip >/dev/null 2>&1; then
+    unzip -q -o "${zip_file}" -d "${bundle_dir}"
+else
+    (cd "${bundle_dir}" && jar xf "${zip_file}")
+fi
 
 if [[ "${update_default_bundle_link}" -eq 1 ]]; then
     if [[ -e "${default_bundle_link}" && ! -L "${default_bundle_link}" ]]; then
